@@ -5,7 +5,7 @@ import unicodedata
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 import httpx
 from nonebot import get_driver, get_plugin_config, logger, on_message
 from nonebot.adapters import Event
@@ -13,11 +13,12 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, MessageSegment
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import Rule
 from pydantic import BaseModel, Field
-from .card import TIMING, load_boss_page, parse_supporter_html, prewarm as _prewarm_render, raid_image, render_assist_card, render_card, set_catalog, set_cdn_cache
+from .card import load_boss_page, parse_supporter_html, prewarm as _prewarm_render, raid_image, render_assist_card, render_card, set_catalog, set_cdn_cache
 from .catalog import Catalog
 from .command import command_rule
 from .stats_card import StatsRow, layout_from_json, render_leaderboard
-from .stats_db import Leader, code_recorded, leaderboard, record_rescue, save_quest
+from .raid_delivery import CardWindow
+from .stats_db import Leader, card_sent, mark_sent, leaderboard, record_rescue, save_quest
 from .sync import SyncError, ensure_pack, has_catalog
 
 class RescueConfig(BaseModel):
@@ -42,9 +43,9 @@ class RescueConfig(BaseModel):
     raid_rescue_db_path: str = ''
     raid_rescue_env_file: str = ''
     raid_rescue_card_ui_dir: str = ''
-    raid_rescue_browser_path: str = ''
     raid_rescue_cookie_writeback: bool = True
     raid_rescue_version_writeback: bool = True
+    raid_rescue_card_font: str = 'msyh.ttc'
     raid_rescue_stats_font: str = ''
     raid_rescue_avatar_url: str = 'https://q1.qlogo.cn/g'
     raid_rescue_avatar_size: int = Field(100, ge=1, le=640)
@@ -57,8 +58,6 @@ class RescueConfig(BaseModel):
     raid_rescue_sync_force: bool = False
     raid_rescue_sync_timeout: float = Field(30.0, gt=0, allow_inf_nan=False)
     raid_rescue_sync_concurrency: int = Field(8, ge=1, le=64)
-    raid_rescue_document_timeout: float = Field(15.0, gt=0, allow_inf_nan=False)
-    raid_rescue_images_timeout: float = Field(10.0, gt=0, allow_inf_nan=False)
     raid_rescue_stats_rows: int = Field(10, ge=1, le=100)
     raid_rescue_stats_layout: str = ''
 __plugin_meta__ = PluginMetadata(name='碧蓝幻想救援', description='救援码→救援卡', usage='发送 8 位救援码 @机器人 #救援统计', type='application', config=RescueConfig)
@@ -69,13 +68,10 @@ USER_AGENT = config.raid_rescue_user_agent.strip() or 'Mozilla/5.0 (Windows NT 1
 SUPPORTER = re.compile('(?:https://game\\.granbluefantasy\\.jp/)?/?#?/?quest/supporter_raid/([0-9]{1,20})/([0-9]{1,20})/([0-9]{1,20})/([0-9]{1,20})/([0-9]{1,20})/([0-9]{1,20})')
 CODE = re.compile('(?<![a-zA-Z0-9_])([0-9a-fA-F]{8})(?![a-zA-Z0-9_])')
 URL = re.compile('(?:https?://|www\\.)[!-~]+', re.I)
-HINT = re.compile('救援|参战|參戰|参戦|参加ID|battle\\s*id|raid\\s*id', re.I)
-BODY_TIMING_THRESHOLD = 0.005
 recent: dict[tuple[int, int, str], float] = {}
 
 def _apply_card_configuration() -> None:
     from . import card as card_module
-    from . import headless_browser
     from . import stats_card
     cdn = config.raid_rescue_cdn_base.strip().rstrip('/')
     if cdn:
@@ -83,15 +79,12 @@ def _apply_card_configuration() -> None:
     card_ui = config.raid_rescue_card_ui_dir.strip()
     if card_ui:
         card_module.CARD_UI_DIR = Path(card_ui)
-        card_module.CARD_TEMPLATE = card_module.CARD_UI_DIR / 'card_template.html'
-    headless_browser.set_browser_path(config.raid_rescue_browser_path.strip())
+    card_module.CARD_FONT = config.raid_rescue_card_font
     font = config.raid_rescue_stats_font.strip()
     if font:
         stats_card.FONT_FILE = font
-    card_module.DOCUMENT_TIMEOUT = float(config.raid_rescue_document_timeout)
     card_module.CDN_TIMEOUT = float(config.raid_rescue_timeout)
     card_module.set_cdn_cache(Path(config.raid_rescue_data_dir.strip() or 'data/gbf_raid_rescue') / 'cdn' / 'quests')
-    card_module.IMAGES_TIMEOUT = float(config.raid_rescue_images_timeout)
 _apply_card_configuration()
 _catalog_instance: Catalog | None = None
 
@@ -129,66 +122,6 @@ def _game_client() -> httpx.AsyncClient:
         _GAME_CLIENT_LOOP = loop
     return _GAME_CLIENT
 
-def _request_label(path: str) -> str:
-    if path in ('', '/'):
-        return '版本页'
-    if path.endswith('battle_key_check'):
-        return '校验'
-    if '/assist_list/' in path and '/search/' not in path:
-        return '列表' + path.rsplit('/', 1)[-1]
-    if path.endswith('/assist/search/quest_setting'):
-        return '搜索设置'
-    if '/assist/search/assist_list/' in path:
-        return '搜索栏位'
-    if '/supporter_raid/' in path:
-        return '页面'
-    return path.rsplit('/', 1)[-1] or path
-
-def _record_request_timing(url: str, response: httpx.Response, total: float, trace: list[tuple[float, str]], started: float) -> None:
-    timing = TIMING.get()
-    if timing is None:
-        return
-    seen: dict[str, float] = {}
-    for moment, name in trace:
-        seen.setdefault(name, moment - started)
-    connect = None
-    if 'connection.connect_tcp.started' in seen and 'connection.connect_tcp.complete' in seen:
-        connect = seen['connection.connect_tcp.complete'] - seen['connection.connect_tcp.started']
-    tls = None
-    if 'connection.start_tls.started' in seen and 'connection.start_tls.complete' in seen:
-        tls = seen['connection.start_tls.complete'] - seen['connection.start_tls.started']
-    wait = None
-    if 'http11.receive_response_headers.started' in seen and 'http11.receive_response_headers.complete' in seen:
-        wait = seen['http11.receive_response_headers.complete'] - seen['http11.receive_response_headers.started']
-    timing.setdefault('requests', []).append({'label': _request_label(urlsplit(url).path), 'total': total, 'connect': connect, 'tls': tls, 'wait': wait, 'body': max(0.0, total - seen['http11.receive_response_headers.complete']) if wait is not None else None, 'reused': connect is None, 'status': response.status_code})
-
-def _format_timing(timing: dict) -> str:
-    parts: list[str] = []
-    for record in timing.get('requests', []):
-        flags: list[str] = []
-        if record.get('status') not in (None, 200):
-            flags.append(f"HTTP {record['status']}")
-        if record.get('wait') is not None:
-            flags.append(f"等待 {record['wait']:.3f}s")
-        if record.get('reused'):
-            flags.append('复用连接')
-        else:
-            if record.get('connect') is not None:
-                flags.append(f"TCP {record['connect']:.3f}s")
-            if record.get('tls') is not None:
-                flags.append(f"TLS {record['tls']:.3f}s")
-        if record.get('body') is not None and record['body'] >= BODY_TIMING_THRESHOLD:
-            flags.append(f"收包 {record['body']:.3f}s")
-        parts.append(f"{record['label']} {record['total']:.3f}s({', '.join(flags) or '-'})")
-    render_parts: list[str] = []
-    for key, label in (('html', 'html'), ('browser', '浏览器'), ('goto', '打开'), ('document', '文档'), ('images', '图片'), ('screenshot', '截图')):
-        if key in timing:
-            render_parts.append(f'{label} {timing[key]:.3f}s')
-    if 'parse' in timing:
-        render_parts.append(f"解析 {timing['parse']:.3f}s")
-    suffix = f" 版本刷新 {timing['refresh']:.3f}s" if 'refresh' in timing else ''
-    return f"命中={timing.get('source') or '无'} 请求[{' | '.join(parts) or '无'}] 渲染[{' / '.join(render_parts) or '无'}]{suffix}"
-
 @dataclass(frozen=True)
 class RaidRoute:
     raid_id: str
@@ -205,11 +138,7 @@ class RaidRoute:
 def extract(text: str) -> str | None:
     text = URL.sub(' ', unicodedata.normalize('NFKC', text)).strip()
     for match in CODE.finditer(text):
-        code = match[1]
-        if code.isdigit() or code.isalpha():
-            if text != code and (not HINT.search(text)):
-                continue
-        return code.upper()
+        return match[1].upper()
     return None
 
 def event_code(event: GroupMessageEvent) -> str | None:
@@ -466,17 +395,9 @@ async def _game_request(method: str, url: str, *, json_data: dict | None=None) -
     if json_data is not None:
         request_kwargs['json'] = json_data
     client = _game_client()
-    trace: list[tuple[float, str]] = []
-
-    async def record(name: str, info: dict) -> None:
-        trace.append((time.perf_counter(), name))
-    started = time.perf_counter()
     request = client.build_request(method, url, **request_kwargs)
-    request.extensions['trace'] = record
     response = await client.send(request)
-    total = time.perf_counter() - started
     client.cookies.clear()
-    _record_request_timing(url, response, total, trace, started)
     await _store_cookie_updates(_set_cookie_map(response))
     return response
 
@@ -493,20 +414,9 @@ async def _refresh_game_version() -> bool:
                 return False
             headers = {'Cookie': cookie, 'Referer': GAME, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'ja,en;q=0.8', 'User-Agent': USER_AGENT}
             client = _game_client()
-            trace: list[tuple[float, str]] = []
-
-            async def record(name: str, info: dict) -> None:
-                trace.append((time.perf_counter(), name))
-            started = time.perf_counter()
             request = client.build_request('GET', GAME, headers=headers)
-            request.extensions['trace'] = record
             response = await client.send(request, follow_redirects=True)
-            total = time.perf_counter() - started
             client.cookies.clear()
-            _record_request_timing(GAME, response, total, trace, started)
-            timing = TIMING.get()
-            if timing is not None:
-                timing['refresh'] = timing.get('refresh', 0.0) + total
             try:
                 if config.raid_rescue_cookie_writeback and _merge_set_cookie(pairs, response):
                     text = await asyncio.to_thread(_write_cookie_file, config.raid_rescue_cookie_file, pairs)
@@ -604,21 +514,13 @@ async def _fetch_supporter_page_once(route: RaidRoute) -> str | None:
         return None
     headers, params = _game_headers(cookie, uid, version)
     client = _game_client()
-    trace: list[tuple[float, str]] = []
-
-    async def record(name: str, info: dict) -> None:
-        trace.append((time.perf_counter(), name))
     url = f'{GAME}quest/content/supporter_raid/{route.raid_id}/{route.select_bp}/{route.is_from_party}'
-    started = time.perf_counter()
     request = client.build_request('GET', url, params=params, headers=headers)
-    request.extensions['trace'] = record
     response = await client.send(request, stream=True)
     try:
         if response.status_code != 200:
             logger.warning('救援页面获取失败 (HTTP {})', response.status_code)
-            total = time.perf_counter() - started
             client.cookies.clear()
-            _record_request_timing(url, response, total, trace, started)
             await response.aclose()
             return None
         raw = b''
@@ -626,11 +528,9 @@ async def _fetch_supporter_page_once(route: RaidRoute) -> str | None:
             raw += chunk
             if _PAGE_STOP_MARKER in raw:
                 break
-        total = time.perf_counter() - started
         cookies = _set_cookie_map(response)
         await response.aclose()
         client.cookies.clear()
-        _record_request_timing(url, response, total, trace, started)
         await _store_cookie_updates(cookies)
     except BaseException:
         try:
@@ -690,12 +590,9 @@ def _match_card(payload, raid_id: str) -> dict | None:
 
 async def find_assist_card(route: RaidRoute) -> dict | None:
     payloads = await asyncio.gather(_get_json(f'{GAME}rest/quest/assist_list/0'), _get_json(f'{GAME}rest/quest/assist_list/1'))
-    for index, payload in enumerate(payloads):
+    for payload in payloads:
         card = _match_card(payload, route.raid_id)
         if card is not None:
-            timing = TIMING.get()
-            if timing is not None:
-                timing['source'] = f'列表{index}'
             return card
     if not config.raid_rescue_search_slots:
         return None
@@ -712,9 +609,6 @@ async def find_assist_card(route: RaidRoute) -> dict | None:
         payload = await _get_json(f'{GAME}rest/quest/assist/search/assist_list/{position}/{quest_id}')
         card = _match_card(payload, route.raid_id)
         if card is not None:
-            timing = TIMING.get()
-            if timing is not None:
-                timing['source'] = '搜索栏位'
             return {**card, '_is_search': True}
     return None
 rescue = on_message(rule=Rule(accepts), priority=RESCUE_PRIORITY, block=False)
@@ -730,127 +624,108 @@ async def _record_stats(event: GroupMessageEvent, code: str, quest_id: str) -> N
     except Exception as exc:
         logger.warning('救援统计写入失败 ({})', type(exc).__name__)
 
-def _queue_state() -> dict:
+_seen_cards: set[tuple[int, int, str]] = set()
+
+
+class RescueQueue(CardWindow):
+    def __init__(self):
+        super().__init__()
+        self.gate = asyncio.Lock()
+        self.worker = asyncio.Lock()
+        self.last = 0.0
+
+    async def create(self, event, code):
+        async with self.worker:
+            loop = asyncio.get_running_loop()
+            wait = self.last + config.raid_rescue_process_interval - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self.last = loop.time()
+            return await _handle_rescue(event, code)
+
+
+def _queue_state() -> RescueQueue:
     loop = asyncio.get_running_loop()
-    state = getattr(loop, '_raid_rescue_queue_state', None)
-    if state is None:
-        state = {'queue': asyncio.Queue(), 'worker': None, 'last': 0.0}
-        setattr(loop, '_raid_rescue_queue_state', state)
-    return state
-_seen_codes: set[str] = set()
+    if not hasattr(loop, '_raid_rescue_queue_state'):
+        loop._raid_rescue_queue_state = RescueQueue()
+    return loop._raid_rescue_queue_state
 
-def _code_recorded(code: str) -> bool:
-    normalized = str(code).strip().upper()
-    if not normalized:
-        return False
+
+async def _already_sent(key):
     if config.raid_rescue_stats_enabled:
-        return code_recorded(_stats_db_path(), normalized)
-    return normalized in _seen_codes
+        return await asyncio.to_thread(card_sent, _stats_db_path(), key)
+    return key in _seen_cards
 
-async def _rescue_worker(state: dict) -> None:
-    queue = state['queue']
-    while True:
-        job = await queue.get()
-        try:
-            interval = float(config.raid_rescue_process_interval)
-            if interval > 0:
-                wait = interval - (time.monotonic() - state['last'])
-                if wait > 0:
-                    await asyncio.sleep(wait)
-            state['last'] = time.monotonic()
-            await _handle_rescue(*job)
-        except Exception as exc:
-            logger.warning('救援处理失败 ({})', type(exc).__name__)
-        finally:
-            queue.task_done()
 
 @rescue.handle()
 async def respond(bot: Bot, event: GroupMessageEvent) -> None:
     code = event_code(event)
     if not code or not config.raid_rescue_enabled:
         return
-    now = time.monotonic()
-    key = (event.self_id, event.group_id, code)
-    for expired in [k for k, end in recent.items() if end <= now]:
-        del recent[expired]
-    if key in recent:
-        return
-    recent[key] = now + config.raid_rescue_repeat_seconds
+    received = asyncio.get_running_loop().time()
+    key = event.self_id, event.group_id, code
     state = _queue_state()
-    state['queue'].put_nowait((bot, event, code, key))
-    if state['worker'] is None or state['worker'].done():
-        state['worker'] = asyncio.get_running_loop().create_task(_rescue_worker(state))
-
-async def _handle_rescue(bot: Bot, event: GroupMessageEvent, code: str, key: tuple) -> None:
-    started = time.monotonic()
-    stamps: dict[str, float] = {}
-    timing: dict = {'requests': [], 'source': ''}
-    token = TIMING.set(timing)
+    for expired in [k for k, end in recent.items() if end <= received]:
+        del recent[expired]
+    if key in recent or key in state.pending:
+        return
+    state.pending.add(key)
     try:
-        route = parse_redirect(await lookup(code))
-        if route is None:
-            logger.info('救援校验未完成，耗时 {:.2f}s | {}', time.monotonic() - started, _format_timing(timing))
+        async with state.gate:
+            if not config.raid_rescue_repeat_card and await _already_sent(key):
+                logger.info('本群已发送救援卡片')
+                return
+            task, fast = state.acquire(event, code, received, state.create)
+        segment = await asyncio.shield(task)
+        if segment is None:
             return
-        if not config.raid_rescue_repeat_card and await asyncio.to_thread(_code_recorded, code):
-            logger.info('救援码已记录，跳过重复卡片 | {}', _format_timing(timing))
-            return
-        stamps['lookup'] = time.monotonic()
-        stats_task = asyncio.create_task(_record_stats(event, code, route.quest_id)) if config.raid_rescue_stats_enabled else None
-        stamps['stats'] = time.monotonic()
-        try:
-            writer = partial(save_quest, _stats_db_path(), route.quest_id) if config.raid_rescue_stats_enabled else None
-            card, page = await asyncio.gather(find_assist_card(route), fetch_supporter_html(route))
-            if stats_task is not None:
-                await stats_task
-            stamps['fetch'] = time.monotonic()
-            if card is not None:
-                image = await asyncio.to_thread(render_assist_card, card, on_resolved=writer)
-            else:
-                if not page:
-                    logger.info('救援页面获取失败，耗时 {:.2f}s | {}', time.monotonic() - started, _format_timing(timing))
-                    return
-                parse_started = time.perf_counter()
-                live = parse_supporter_html(page)
-                timing['parse'] = time.perf_counter() - parse_started
-                if not timing.get('source'):
-                    timing['source'] = '页面'
-                image = await asyncio.to_thread(render_card, live, quest_id=route.quest_id, quest_type=route.quest_type, raid_id=route.raid_id, on_resolved=writer)
-            stamps['render'] = time.monotonic()
-        except Exception as exc:
-            logger.warning('救援卡片生成失败 ({}) | {}', type(exc).__name__, _format_timing(timing))
-            return
-        finally:
-            if stats_task is not None and (not stats_task.done()):
-                stats_task.cancel()
-        await bot.send(event, MessageSegment.image(image))
-        stamps['send'] = time.monotonic()
-        logger.info('救援卡片耗时 {:.2f}s（校验 {:.2f}s / 统计 {:.2f}s / 获取 {:.2f}s / 渲染 {:.2f}s / 发送 {:.2f}s）', stamps['send'] - started, stamps['lookup'] - started, stamps['stats'] - stamps['lookup'], stamps['fetch'] - stamps['stats'], stamps['render'] - stamps['fetch'], stamps['send'] - stamps['render'])
-        logger.info('救援明细：{}', _format_timing(timing))
-        _seen_codes.add(str(code).upper())
-    except BaseException:
-        recent.pop(key, None)
-        raise
+        if fast:
+            logger.info('fast-upload group={}', event.group_id)
+        await bot.send(event, segment)
+        recent[key] = received + config.raid_rescue_repeat_seconds
+        if config.raid_rescue_stats_enabled:
+            await asyncio.to_thread(mark_sent, _stats_db_path(), key)
+        else:
+            _seen_cards.add(key)
     finally:
-        TIMING.reset(token)
+        state.pending.remove(key)
+
+
+async def _handle_rescue(event: GroupMessageEvent, code: str) -> bytes | None:
+    route = parse_redirect(await lookup(code))
+    if route is None:
+        logger.info('救援校验未完成')
+        return
+    stats_task = asyncio.create_task(_record_stats(event, code, route.quest_id)) if config.raid_rescue_stats_enabled else None
+    try:
+        writer = partial(save_quest, _stats_db_path(), route.quest_id) if config.raid_rescue_stats_enabled else None
+        card, page = await asyncio.gather(find_assist_card(route), fetch_supporter_html(route))
+        if stats_task is not None:
+            await stats_task
+        if card is not None:
+            image = await asyncio.to_thread(render_assist_card, card, on_resolved=writer)
+        else:
+            if not page:
+                logger.info('救援页面获取失败')
+                return
+            live = parse_supporter_html(page)
+            image = await asyncio.to_thread(render_card, live, quest_id=route.quest_id, quest_type=route.quest_type, raid_id=route.raid_id, on_resolved=writer)
+    except Exception as exc:
+        logger.exception('救援卡片生成失败 ({})', type(exc).__name__)
+        return
+    finally:
+        if stats_task is not None and (not stats_task.done()):
+            stats_task.cancel()
+    return image
+
 
 async def _prewarm() -> None:
     if not config.raid_rescue_enabled:
         return
-    try:
-        _game_client()
-    except Exception:
-        pass
+    _game_client()
     if config.raid_rescue_sync_on_start or not has_catalog(_data_dir()):
-        try:
-            await asyncio.to_thread(_sync_data, bool(config.raid_rescue_sync_force))
-        except Exception:
-            pass
+        await asyncio.to_thread(_sync_data, config.raid_rescue_sync_force)
     _current_catalog()
-    try:
-        await asyncio.to_thread(_prewarm_render)
-    except Exception:
-        pass
-try:
-    get_driver().on_startup(_prewarm)
-except Exception:
-    pass
+    await asyncio.to_thread(_prewarm_render)
+
+get_driver().on_startup(_prewarm)

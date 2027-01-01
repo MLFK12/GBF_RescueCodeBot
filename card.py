@@ -1,26 +1,17 @@
 from __future__ import annotations
 import html as html_lib
-import base64
-import contextvars
 import logging
 import re
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import httpx
-from .headless_browser import browser_session
+from .raid_painter import Card, artwork, face, paint
 logger = logging.getLogger(__name__)
-TIMING: contextvars.ContextVar[dict | None] = contextvars.ContextVar('raid_card_timing', default=None)
 CDN_BASE = 'https://prd-game-a-granbluefantasy.akamaized.net'
 PACKAGE_DIR = Path(__file__).resolve().parent
 CARD_UI_DIR = PACKAGE_DIR / 'resources' / 'raid-rescue-game'
-CARD_TEMPLATE = CARD_UI_DIR / 'card_template.html'
-CARD_WIDTH = 303
-CARD_HEIGHT = 81
-CARD_SCALE = 2.0
-DOCUMENT_TIMEOUT = 15.0
-IMAGES_TIMEOUT = 10.0
+CARD_FONT = 'msyh.ttc'
 _catalog = None
 CDN_TIMEOUT = 10.0
 _cdn_cache_dir: Path | None = None
@@ -89,6 +80,8 @@ class LiveRaid:
     timeline_id: str = ''
     user_id: str = ''
     raid_type: str = ''
+    selectable_bp: bool = False
+    assist_comment: str = ""
 
 @dataclass(frozen=True)
 class BossPage:
@@ -188,7 +181,9 @@ def parse_supporter_html(page: str) -> LiveRaid:
         if request_text:
             requester = request_text.removesuffix('からの救援依頼').strip()
     roots = _root_attrs(page)
-    return LiveRaid(name=name, participants=participants, remaining=remaining, bp=bp, hp=hp, enemy_id=_enemy_id(page), hp_percent=hp_percent, requester=requester or '', job_icon=_img_src(page, 'img-job-icon') or '', bp_use_html=use_ap, effect_class=_effect_class(page), campaign=campaign, thumbnail=_img_src(page, 'img-raid-thumbnail') or '', data_bp=roots.get('bp', ''), viewer_id=roots.get('viewer-id', ''), buff_name=roots.get('buff-name', ''), cjs_id=roots.get('cjs-id', ''), is_semi=roots.get('is-semi', ''), timeline_id=roots.get('timeline-id', ''), user_id=roots.get('user-id', ''), raid_type=roots.get('raid-type', ''))
+    return LiveRaid(
+        selectable_bp=bool(_class_text(page, 'prt-select-bp')),
+        assist_comment=_class_text(page, 'txt-assist-comment') or '', name=name, participants=participants, remaining=remaining, bp=bp, hp=hp, enemy_id=_enemy_id(page), hp_percent=hp_percent, requester=requester or '', job_icon=_img_src(page, 'img-job-icon') or '', bp_use_html=use_ap, effect_class=_effect_class(page), campaign=campaign, thumbnail=_img_src(page, 'img-raid-thumbnail') or '', data_bp=roots.get('bp', ''), viewer_id=roots.get('viewer-id', ''), buff_name=roots.get('buff-name', ''), cjs_id=roots.get('cjs-id', ''), is_semi=roots.get('is-semi', ''), timeline_id=roots.get('timeline-id', ''), user_id=roots.get('user-id', ''), raid_type=roots.get('raid-type', ''))
 
 def thumbnail_url(image: str | None) -> str | None:
     if not image:
@@ -333,89 +328,6 @@ def _use_ap_info(value: str) -> tuple[str, str, bool]:
     classes = cls.group(1) or cls.group(2) or '' if cls else ''
     return (ap.group(1) if ap else '0', amax.group(1) if amax else '0', 'decreased' in classes)
 
-def _ap_html(ap: str, amax: str, unpopular: bool) -> str:
-    try:
-        used = int(ap)
-        maximum = int(amax)
-    except (TypeError, ValueError):
-        used, maximum = (0, 0)
-    if used <= 0:
-        return f'''<div class="prt-use-ap{(' decreased' if unpopular else '')} bp0" data-ap="{used}" data-ap-max="{maximum}"></div>'''
-    if used < maximum:
-        icons = ''.join(('<span class="ico-ap"></span>' if index < used else '<span class="ico-ap-none"></span>' for index in range(maximum)))
-    else:
-        icons = '<span class="ico-ap"></span>' * used
-    return f'''<div class="prt-use-ap{(' decreased' if unpopular else '')}" data-ap="{used}" data-ap-max="{maximum}">{icons}</div>'''
-
-def _boost(icon: int, number: object) -> str:
-    return f'<div class="prt-boost-icon ico-effect-{icon}"><div class="ico-number-{int(number or 0)}"></div></div>'
-
-def _effect_html(item: dict) -> str:
-    result: list[str] = []
-    if item.get('is_guild_invite') and item.get('is_teamraid'):
-        boosts = item.get('boost') or []
-        if item.get('is_boost') and boosts:
-            first = boosts[0]
-            second = boosts[1] if len(boosts) > 1 else None
-            first_id = int(first.get('boost_id', 0) or 0)
-            if first_id == 1 and (not second):
-                result.append(_boost(1, first.get('level')))
-                result.append(_boost(2, 0))
-            elif first_id == 2:
-                result.append(_boost(1, 0))
-                result.append(_boost(2, first.get('level')))
-            else:
-                result.append(_boost(first_id, first.get('level')))
-                if second:
-                    result.append(_boost(int(second.get('boost_id', 0) or 0), second.get('level')))
-        else:
-            result.append(_boost(1, 0))
-            result.append(_boost(2, 0))
-    for key, icon in (('start_bonus_action_param', 3), ('start_assist_bonus_action_param', 4)):
-        try:
-            if int(item.get(key) or 0) > 0:
-                result.append(_boost(icon, item.get(key)))
-        except (TypeError, ValueError):
-            pass
-    if item.get('is_adddrop') is True:
-        result.append('<div class="prt-boost-icon ico-effect-5"></div>')
-    extra = str(item.get('_effect_class') or '').strip()
-    if re.fullmatch('ico-effect-\\d+', extra):
-        result.append(f'<div class="prt-boost-icon {extra}"></div>')
-    return ''.join(result)
-
-def _request_html(item: dict) -> str:
-    raid = item.get('raid') or {}
-    parts: list[str] = []
-    if item.get('is_complete_perfection_proof'):
-        parts.append('<div class="ico-job-perfection"></div>')
-    job_id = str(item.get('owner_job_id') or '0')
-    if job_id.isdecimal() and (CARD_UI_DIR / 'assets' / f'job_{job_id}.png').is_file():
-        parts.append(f'<img class="img-job-icon" src="assets/job_{job_id}.png" alt="" />')
-    name = html_lib.escape(str(item.get('called_user_name') or ''))
-    parts.append("<div class='txt-request'><span class='txt-request-name'>" + name + '</span>からの救援依頼</div>')
-    parts.append('<div class="ico-user-status"></div>')
-    return ''.join(parts)
-
-def _root_classes(item: dict) -> str:
-    classes = ''
-    if item.get('_is_search'):
-        classes += ' search'
-    if item.get('is_beginner'):
-        classes += ' beginner'
-    elif item.get('is_same_guild'):
-        classes += ' guild-member'
-    elif item.get('is_friend'):
-        classes += ' friend'
-    if (item.get('raid') or {}).get('assist_comment'):
-        classes += ' show-assist-comment'
-    return classes
-
-def _root_attr_html(item: dict, title: str) -> str:
-    raid = item.get('raid') or {}
-    values = {'quest-id': raid.get('quest_id', ''), 'quest-type': raid.get('quest_type', ''), 'raid-id': raid.get('multi_raid_id', ''), 'raid-type': item.get('data-raid-type', ''), 'viewer-id': raid.get('viewer_id', ''), 'chapter-name': title, 'bp': item.get('used_battle_point', ''), 'buff-name': item.get('buff_name', ''), 'cjs-id': item.get('cjs_id', ''), 'is-semi': item.get('is_semi', ''), 'timeline-id': raid.get('multi_raid_timeline_id', ''), 'user-id': raid.get('user_id', '')}
-    return ''.join((f''' data-{key}="{html_lib.escape('' if value is None else str(value), quote=True)}"''' for key, value in values.items()))
-
 def _card_from_live(live: LiveRaid, *, quest_id: str, quest_type: str, raid_id: str) -> dict:
     ap, amax, unpopular = _use_ap_info(live.bp_use_html)
     campaign = live.campaign or ''
@@ -426,17 +338,10 @@ def _card_from_live(live: LiveRaid, *, quest_id: str, quest_type: str, raid_id: 
         elif '半' in campaign:
             ap, amax = ('1', '2')
     member, limit = _participants(live.participants)
-    return {'chapter_name': live.name, 'boss_image': _normalise_boss_image(live.thumbnail), 'called_user_name': live.requester, 'owner_job_id': _job_id(live.job_icon), 'member_count': member, 'assist_user_limit': limit, 'boss_hp_width': live.hp_percent if live.hp_percent is not None else 0, 'remaining_time': live.remaining, 'used_battle_point': ap, 'used_battle_point_max': amax, 'is_half': bool(campaign), 'is_unpopular': unpopular, 'is_adddrop': live.effect_class == 'ico-effect-5', 'is_beginner': False, 'is_same_guild': False, 'is_friend': False, 'is_trial_multi': False, 'is_semi': live.is_semi, 'is_complete_perfection_proof': False, 'bp_select_type': 1, 'buff_name': live.buff_name, 'cjs_id': live.cjs_id, 'data-raid-type': live.raid_type or '1', 'is_search': False, 'is_bonus': False, '_effect_class': '' if live.effect_class == 'ico-effect-5' else live.effect_class, 'raid': {'multi_raid_id': raid_id, 'quest_id': quest_id, 'quest_type': quest_type, 'multi_raid_timeline_id': live.timeline_id, 'user_id': live.user_id, 'viewer_id': live.viewer_id, 'assist_comment': ''}}
+    return {'chapter_name': live.name, 'boss_image': _normalise_boss_image(live.thumbnail), 'called_user_name': live.requester, 'owner_job_id': _job_id(live.job_icon), 'member_count': member, 'assist_user_limit': limit, 'boss_hp_width': live.hp_percent if live.hp_percent is not None else 0, 'remaining_time': live.remaining, 'used_battle_point': ap, 'used_battle_point_max': amax, 'is_half': bool(campaign), 'is_unpopular': unpopular, 'is_adddrop': live.effect_class == 'ico-effect-5', 'is_beginner': False, 'is_same_guild': False, 'is_friend': False, 'is_trial_multi': False, 'is_semi': live.is_semi, 'is_complete_perfection_proof': False, 'bp_select_type': 2 if live.selectable_bp else 1, 'buff_name': live.buff_name, 'cjs_id': live.cjs_id, 'data-raid-type': live.raid_type or '1', 'is_search': False, 'is_bonus': False, '_effect_class': '' if live.effect_class == 'ico-effect-5' else live.effect_class, 'raid': {'multi_raid_id': raid_id, 'quest_id': quest_id, 'quest_type': quest_type, 'multi_raid_timeline_id': live.timeline_id, 'user_id': live.user_id, 'viewer_id': live.viewer_id, 'assist_comment': live.assist_comment}}
 QuestWriter = Callable[[str, str], None]
 
-def _image_mime(data: bytes) -> str:
-    if data.startswith(b'\xff\xd8\xff'):
-        return 'image/jpeg'
-    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
-        return 'image/webp'
-    return 'image/png'
-
-def _build_card(item: dict, *, on_resolved: QuestWriter | None=None) -> str:
+def _build_card(item: dict, *, on_resolved: QuestWriter | None=None) -> Card:
     raid = item.get('raid') or {}
     quest_id = str(raid.get('quest_id') or '')
     static = load_boss_page(quest_id)
@@ -458,102 +363,17 @@ def _build_card(item: dict, *, on_resolved: QuestWriter | None=None) -> str:
     if on_resolved is not None:
         on_resolved(title, image)
     thumbnail = raid_image(quest_id, image)
-    thumbnail_html = ''
-    if thumbnail is not None:
-        encoded = base64.b64encode(thumbnail).decode('ascii')
-        mime = _image_mime(thumbnail)
-        thumbnail_html = f'<img class="img-raid-thumbnail" src="data:{mime};base64,{encoded}" alt="" />'
-    thumbnail_classes = ''
-    if item.get('is_bonus'):
-        thumbnail_classes += ' bonus_target'
-    if is_trial:
-        thumbnail_classes += ' label-trial'
-    effect = _effect_html(item)
-    try:
-        hp_width = max(0.0, min(100.0, float(item.get('boss_hp_width') or 0)))
-    except (TypeError, ValueError):
-        hp_width = 0.0
-    raid_type = str(item.get('data-raid-type') or '')
-    if raid_type == '0':
-        status_html = '<div class="ico-enter"></div>'
-    elif str(item.get('bp_select_type') or '1') == '2':
-        status_html = '<div class="prt-select-bp">BP×2</div>'
-    else:
-        status_html = _ap_html(str(item.get('used_battle_point') or '0'), str(item.get('used_battle_point_max') or '0'), bool(item.get('is_unpopular')))
-    member = str(item.get('member_count') or '0')
-    limit = str(item.get('assist_user_limit') or '0')
-    boss_count_html = ''
-    try:
-        if int(item.get('boss_count') or 1) > 1 and int(item.get('boss_count_alive') or 0) > 0:
-            boss_count_html = f"""<div class="prt-boss-count">{int(item.get('boss_count_alive'))}</div>"""
-    except (TypeError, ValueError):
-        pass
-    campaign_html = ''
-    if item.get('is_half'):
-        campaign_html = '<div class="txt-half-campaign">BP 1/2</div>'
-    comment = str(raid.get('assist_comment') or '')
-    comment_html = ''
-    if comment:
-        comment_html = '<div class="prt-assist-comment"><div class="txt-assist-comment">' + html_lib.escape(comment) + '</div></div>'
-    body_style = 'width:303px;height:96px;' if comment else 'width:303px;height:81px;'
-    replacements = {'BODY_STYLE': body_style, 'ROOT_CLASSES': _root_classes(item), 'ROOT_ATTRS': _root_attr_html(item, title), 'THUMBNAIL_CLASSES': thumbnail_classes, 'THUMBNAIL_IMAGE': thumbnail_html, 'TITLE': html_lib.escape(title), 'EFFECT_ICON': effect, 'HP_WIDTH': f'{hp_width:g}', 'STATUS_BP': status_html, 'PARTICIPANTS': html_lib.escape(f'{member}/{limit}'), 'REMAINING': html_lib.escape(str(item.get('remaining_time') or '')), 'BOSS_COUNT': boss_count_html, 'REQUEST_INFO': _request_html(item), 'CAMPAIGN': campaign_html, 'ASSIST_COMMENT': comment_html}
-    html = CARD_TEMPLATE.read_text(encoding='utf-8')
-    for key, value in replacements.items():
-        html = html.replace('{{' + key + '}}', value)
-    return html
-
-def _render_html(live: LiveRaid, *, quest_id: str, quest_type: str, raid_id: str, on_resolved: QuestWriter | None=None) -> str:
-    return _build_card(_card_from_live(live, quest_id=quest_id, quest_type=quest_type, raid_id=raid_id), on_resolved=on_resolved)
-
-def _render_png(html: str) -> bytes:
-    if not CARD_TEMPLATE.is_file():
-        raise CardError('救援卡片模板不存在')
-    timing = TIMING.get()
-    try:
-        started = time.perf_counter()
-
-        def mark(name: str) -> None:
-            nonlocal started
-            if timing is not None:
-                timing[name] = time.perf_counter() - started
-            started = time.perf_counter()
-        with browser_session() as browser:
-            mark('browser')
-            browser.set_viewport(width=CARD_WIDTH, height=CARD_HEIGHT, scale=CARD_SCALE)
-            browser.use_document_base(CARD_TEMPLATE.as_uri())
-            mark('goto')
-            browser.write_html(html)
-            browser.wait_document(timeout=DOCUMENT_TIMEOUT, settle=0.0)
-            mark('document')
-            browser.wait_images(timeout=IMAGES_TIMEOUT)
-            mark('images')
-            png = browser.screenshot()
-            mark('screenshot')
-            return png
-    except CardError:
-        raise
-    except Exception as exc:
-        raise CardError('救援卡片渲染失败') from exc
+    return Card(item, title, thumbnail)
 
 def prewarm() -> None:
-    if not CARD_TEMPLATE.is_file():
-        return
-    with browser_session() as browser:
-        browser.set_viewport(width=CARD_WIDTH, height=CARD_HEIGHT, scale=CARD_SCALE)
-        browser.use_document_base(CARD_TEMPLATE.as_uri())
+    artwork(CARD_UI_DIR / 'assets')
+    for size in (18, 20, 22):
+        face(CARD_FONT, size)
 
 def render_assist_card(item: dict, *, on_resolved: QuestWriter | None=None) -> bytes:
-    timing = TIMING.get()
-    started = time.perf_counter()
-    html = _build_card(item, on_resolved=on_resolved)
-    if timing is not None:
-        timing['html'] = time.perf_counter() - started
-    return _render_png(html)
+    card = _build_card(item, on_resolved=on_resolved)
+    return paint(card, CARD_UI_DIR / 'assets', CARD_FONT, None)
 
 def render_card(live: LiveRaid, *, quest_id: str, quest_type: str, raid_id: str, on_resolved: QuestWriter | None=None) -> bytes:
-    timing = TIMING.get()
-    started = time.perf_counter()
-    html = _render_html(live, quest_id=quest_id, quest_type=quest_type, raid_id=raid_id, on_resolved=on_resolved)
-    if timing is not None:
-        timing['html'] = time.perf_counter() - started
-    return _render_png(html)
+    item = _card_from_live(live, quest_id=quest_id, quest_type=quest_type, raid_id=raid_id)
+    return render_assist_card(item, on_resolved=on_resolved)

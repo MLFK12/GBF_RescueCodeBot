@@ -1,6 +1,4 @@
 from __future__ import annotations
-import json
-import sys
 import time
 from dataclasses import dataclass
 from .storage import transaction
@@ -23,14 +21,6 @@ def record_rescue(db_path: str | None, user_id: str | int, code: str, quest_id: 
         connection.execute("\n            insert into user_quest_counts\n                (group_id, user_id, quest_id, quest_title, count, first_count_at, last_count_at)\n            values (?, ?, ?, ?, 1, ?, ?)\n            on conflict(group_id, user_id, quest_id) do update set\n                count = count + 1,\n                quest_title = case\n                    when excluded.quest_title != '' then excluded.quest_title\n                    else quest_title\n                end,\n                last_count_at = excluded.last_count_at\n            ", (group, user, quest, title, now, now))
     return True
 
-def get_counts(db_path: str | None=None, *, user_id: str | int | None=None) -> list[dict]:
-    with transaction(db_path) as connection:
-        if user_id is None:
-            rows = connection.execute('\n                select group_id, user_id, quest_id, quest_title, count,\n                       first_count_at, last_count_at\n                from user_quest_counts\n                order by count desc, last_count_at desc\n                ').fetchall()
-        else:
-            rows = connection.execute('\n                select group_id, user_id, quest_id, quest_title, count,\n                       first_count_at, last_count_at\n                from user_quest_counts\n                where user_id = ?\n                order by count desc, last_count_at desc\n                ', (str(user_id),)).fetchall()
-    return [dict(row) for row in rows]
-
 def save_quest(db_path: str | None, quest_id: str, title: str, image_url: str) -> None:
     with transaction(db_path, write=True) as connection:
         connection.execute('\n            insert into rescue_quests (quest_id, title, image_url) values (?, ?, ?)\n            on conflict(quest_id) do update set title=excluded.title, image_url=excluded.image_url\n            ', (quest_id, title, image_url))
@@ -51,16 +41,17 @@ def leaderboard(db_path: str | None, group_id: int | str, *, limit: int=10) -> l
         rows = connection.execute("\n            with totals as (\n                select user_id, sum(count) as total, max(last_count_at) as reached\n                from user_quest_counts\n                where group_id = ?\n                group by user_id\n                order by total desc, reached, user_id\n                limit ?\n            ),\n            best as (\n                select u.user_id, u.quest_id, u.quest_title, u.count,\n                       row_number() over (\n                           partition by u.user_id\n                           order by u.count desc, u.last_count_at, u.quest_id\n                       ) as pos\n                from user_quest_counts u\n                join totals t on t.user_id = u.user_id\n                where u.group_id = ?\n            )\n            select t.user_id, t.total, b.quest_id,\n                   coalesce(nullif(b.quest_title, ''), q.title, ''), b.count,\n                   coalesce(q.image_url, '')\n            from totals t\n            join best b on b.user_id = t.user_id and b.pos = 1\n            left join rescue_quests q on q.quest_id = b.quest_id\n            order by t.total desc, t.reached, t.user_id\n            ", (group, top, group)).fetchall()
         return [Leader(*row) for row in rows]
 
-def main() -> None:
-    path = sys.argv[1] if len(sys.argv) > 1 else None
-    print(json.dumps(get_counts(path), ensure_ascii=False, indent=2))
-if __name__ == '__main__':
-    main()
+def card_sent(db_path, key):
+    with transaction(db_path) as db:
+        return db.execute(
+            'SELECT 1 FROM rescue_card_deliveries WHERE bot_id=? AND group_id=? AND code=?',
+            key,
+        ).fetchone() is not None
 
-def code_recorded(db_path: str | None, code: str) -> bool:
-    normalized = str(code).strip().upper()
-    if not normalized:
-        return False
-    with transaction(db_path) as connection:
-        row = connection.execute('select 1 from rescue_codes where code = ? limit 1', (normalized,)).fetchone()
-    return row is not None
+
+def mark_sent(db_path, key):
+    with transaction(db_path, write=True) as db:
+        db.execute(
+            'INSERT INTO rescue_card_deliveries (bot_id, group_id, code) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+            key,
+        )

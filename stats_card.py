@@ -43,13 +43,7 @@ DEFAULT_LAYOUT = Layout()
 
 @lru_cache(maxsize=32)
 def font(size: int):
-    try:
-        return ImageFont.truetype(FONT_FILE, size)
-    except OSError:
-        try:
-            return ImageFont.load_default(size=size)
-        except TypeError:
-            return ImageFont.load_default()
+    return ImageFont.truetype(FONT_FILE, size)
 
 @lru_cache(maxsize=8)
 def _avatar_mask(size: int) -> Image.Image:

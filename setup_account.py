@@ -10,7 +10,18 @@ import time
 import urllib.request
 from pathlib import Path
 from websockets.sync.client import connect
-import headless_browser
+BROWSER_CANDIDATES = ('C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files\\Chromium\\Application\\chrome.exe', '/usr/bin/microsoft-edge', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')
+BROWSER_NAMES = ('msedge', 'chrome', 'chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable', 'microsoft-edge')
+
+def _browser_path() -> str:
+    for name in BROWSER_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in BROWSER_CANDIDATES:
+        if Path(candidate).is_file():
+            return candidate
+    raise RuntimeError('请安装 Edge、Chrome 或 Chromium 用于手动登录')
 GAME_URL = 'https://game.granbluefantasy.jp/'
 LOGIN_TIMEOUT = 600.0
 POLL_SECONDS = 1.0
@@ -129,7 +140,7 @@ def main() -> int:
     if not cookie_path.is_absolute():
         cookie_path = root / cookie_path
     try:
-        executable = headless_browser._browser_path()
+        executable = _browser_path()
     except RuntimeError as exc:
         print(str(exc))
         return 1
